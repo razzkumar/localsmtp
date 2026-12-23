@@ -5,7 +5,7 @@ import (
 	"io/fs"
 )
 
-//go:embed dist
+//go:embed all:dist
 var Assets embed.FS
 
 func Dist() (fs.FS, error) {

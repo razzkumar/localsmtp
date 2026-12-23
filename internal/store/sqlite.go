@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -11,11 +12,49 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+const (
+	BoxInbox = "inbox"
+	BoxSent  = "sent"
+	BoxAll   = "all"
+)
+
+const snippetLength = 200
+
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+const searchClause = ` AND (m.subject LIKE ? ESCAPE '\'
+    OR m.from_email LIKE ? ESCAPE '\'
+    OR m.from_name LIKE ? ESCAPE '\'
+    OR m.plain LIKE ? ESCAPE '\'
+    OR EXISTS (SELECT 1 FROM recipients r2 WHERE r2.message_id = m.id
+        AND r2.email LIKE ? ESCAPE '\' AND (r2.type <> 'bcc' OR ?)))`
+
 type Store struct {
-	db *sql.DB
+	db          uncancellableDB
+	maxMessages int
 }
 
-func Open(ctx context.Context, path string) (*Store, error) {
+type uncancellableDB struct {
+	*sql.DB
+}
+
+func (d uncancellableDB) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return d.DB.ExecContext(context.WithoutCancel(ctx), query, args...)
+}
+
+func (d uncancellableDB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return d.DB.QueryContext(context.WithoutCancel(ctx), query, args...)
+}
+
+func (d uncancellableDB) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return d.DB.QueryRowContext(context.WithoutCancel(ctx), query, args...)
+}
+
+func (d uncancellableDB) PingContext(ctx context.Context) error {
+	return d.DB.PingContext(context.WithoutCancel(ctx))
+}
+
+func Open(ctx context.Context, path string, maxMessages int) (*Store, error) {
 	trimmed := strings.TrimSpace(path)
 	inMemory := false
 	if trimmed == "" {
@@ -25,83 +64,119 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	if strings.Contains(trimmed, "mode=memory") || trimmed == ":memory:" || trimmed == "file::memory:" {
 		inMemory = true
 	}
-	db, err := sql.Open("sqlite", trimmed)
+	separator := "?"
+	if strings.Contains(trimmed, "?") {
+		separator = "&"
+	}
+	db, err := sql.Open("sqlite", trimmed+separator+"_pragma=foreign_keys(1)")
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	if _, err := db.ExecContext(ctx, "PRAGMA foreign_keys = ON;"); err != nil {
-		return nil, fmt.Errorf("enable foreign keys: %w", err)
-	}
 	if !inMemory {
 		if _, err := db.ExecContext(ctx, "PRAGMA journal_mode = WAL;"); err != nil {
 			return nil, fmt.Errorf("enable WAL: %w", err)
 		}
 	}
-	return &Store{db: db}, nil
+	return &Store{db: uncancellableDB{db}, maxMessages: maxMessages}, nil
 }
 
 func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-func (s *Store) EnsureSchema(ctx context.Context) error {
-	statements := []string{
-		`CREATE TABLE IF NOT EXISTS users (
-            email TEXT PRIMARY KEY,
-            created_at INTEGER NOT NULL,
-            last_login INTEGER NOT NULL
-        );`,
-		`CREATE TABLE IF NOT EXISTS messages (
-            id TEXT PRIMARY KEY,
-            from_email TEXT NOT NULL,
-            subject TEXT NOT NULL,
-            text_body TEXT,
-            html_body TEXT,
-            raw BLOB NOT NULL,
-            raw_size INTEGER NOT NULL,
-            created_at INTEGER NOT NULL
-        );`,
-		`CREATE TABLE IF NOT EXISTS recipients (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            message_id TEXT NOT NULL,
-            email TEXT NOT NULL,
-            type TEXT NOT NULL,
-            FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
-        );`,
-		`CREATE TABLE IF NOT EXISTS attachments (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            message_id TEXT NOT NULL,
-            filename TEXT NOT NULL,
-            content_type TEXT NOT NULL,
-            data BLOB NOT NULL,
-            size INTEGER NOT NULL,
-            FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
-        );`,
-		`CREATE TABLE IF NOT EXISTS message_reads (
-            message_id TEXT NOT NULL,
-            email TEXT NOT NULL,
-            read_at INTEGER NOT NULL,
-            PRIMARY KEY (message_id, email),
-            FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
-        );`,
-		`CREATE INDEX IF NOT EXISTS idx_recipients_email ON recipients(email);`,
-		`CREATE INDEX IF NOT EXISTS idx_recipients_email_message ON recipients(email, message_id);`,
-		`CREATE INDEX IF NOT EXISTS idx_recipients_message ON recipients(message_id);`,
-		`CREATE INDEX IF NOT EXISTS idx_messages_from ON messages(from_email);`,
-		`CREATE INDEX IF NOT EXISTS idx_messages_from_created ON messages(from_email, created_at);`,
-		`CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at);`,
-		`CREATE INDEX IF NOT EXISTS idx_messages_created_id ON messages(created_at, id);`,
-		`CREATE INDEX IF NOT EXISTS idx_message_reads_email ON message_reads(email);`,
-	}
+var migrations = []string{
+	`
+	CREATE TABLE IF NOT EXISTS users (
+		email TEXT PRIMARY KEY,
+		created_at INTEGER NOT NULL,
+		last_login INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS messages (
+		id TEXT PRIMARY KEY,
+		from_email TEXT NOT NULL,
+		subject TEXT NOT NULL,
+		text_body TEXT,
+		html_body TEXT,
+		raw BLOB NOT NULL,
+		raw_size INTEGER NOT NULL,
+		created_at INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS recipients (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		message_id TEXT NOT NULL,
+		email TEXT NOT NULL,
+		type TEXT NOT NULL,
+		FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
+	);
+	CREATE TABLE IF NOT EXISTS attachments (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		message_id TEXT NOT NULL,
+		filename TEXT NOT NULL,
+		content_type TEXT NOT NULL,
+		data BLOB NOT NULL,
+		size INTEGER NOT NULL,
+		FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
+	);
+	CREATE TABLE IF NOT EXISTS message_reads (
+		message_id TEXT NOT NULL,
+		email TEXT NOT NULL,
+		read_at INTEGER NOT NULL,
+		PRIMARY KEY (message_id, email),
+		FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
+	);
+	CREATE INDEX IF NOT EXISTS idx_recipients_email ON recipients(email);
+	CREATE INDEX IF NOT EXISTS idx_recipients_email_message ON recipients(email, message_id);
+	CREATE INDEX IF NOT EXISTS idx_recipients_message ON recipients(message_id);
+	CREATE INDEX IF NOT EXISTS idx_messages_from ON messages(from_email);
+	CREATE INDEX IF NOT EXISTS idx_messages_from_created ON messages(from_email, created_at);
+	CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at);
+	CREATE INDEX IF NOT EXISTS idx_messages_created_id ON messages(created_at, id);
+	CREATE INDEX IF NOT EXISTS idx_message_reads_email ON message_reads(email);
+	`,
+	`
+	ALTER TABLE messages ADD COLUMN from_name TEXT NOT NULL DEFAULT '';
+	ALTER TABLE messages ADD COLUMN envelope_from TEXT NOT NULL DEFAULT '';
+	ALTER TABLE messages ADD COLUMN plain TEXT NOT NULL DEFAULT '';
+	ALTER TABLE messages ADD COLUMN in_sent INTEGER NOT NULL DEFAULT 1;
+	ALTER TABLE recipients ADD COLUMN in_inbox INTEGER NOT NULL DEFAULT 1;
+	ALTER TABLE attachments ADD COLUMN content_id TEXT NOT NULL DEFAULT '';
+	UPDATE messages SET plain = trim(replace(replace(coalesce(text_body, ''), char(13), ''), char(10), ' '));
+	`,
+}
 
-	for _, statement := range statements {
-		if _, err := s.db.ExecContext(ctx, statement); err != nil {
-			return fmt.Errorf("apply schema: %w", err)
+func (s *Store) EnsureSchema(ctx context.Context) error {
+	var version int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version;").Scan(&version); err != nil {
+		return fmt.Errorf("read schema version: %w", err)
+	}
+	for ; version < len(migrations); version++ {
+		if err := s.migrate(ctx, migrations[version], version+1); err != nil {
+			return fmt.Errorf("apply schema version %d: %w", version+1, err)
 		}
 	}
 	return nil
+}
+
+func (s *Store) migrate(ctx context.Context, statements string, version int) error {
+	ctx = context.WithoutCancel(ctx)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, statements); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d;", version)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) Ping(ctx context.Context) error {
+	return s.db.PingContext(ctx)
 }
 
 func (s *Store) UpsertUser(ctx context.Context, email string, now time.Time) error {
@@ -116,6 +191,7 @@ func (s *Store) UpsertUser(ctx context.Context, email string, now time.Time) err
 }
 
 func (s *Store) InsertMessage(ctx context.Context, message Message, recipients []Recipient, attachments []Attachment) error {
+	ctx = context.WithoutCancel(ctx)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
@@ -123,11 +199,14 @@ func (s *Store) InsertMessage(ctx context.Context, message Message, recipients [
 	defer tx.Rollback()
 
 	_, err = tx.ExecContext(ctx, `INSERT INTO messages
-        (id, from_email, subject, text_body, html_body, raw, raw_size, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
+        (id, from_email, from_name, envelope_from, subject, plain, text_body, html_body, raw, raw_size, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
 		message.ID,
 		message.From,
+		message.FromName,
+		message.EnvelopeFrom,
 		message.Subject,
+		message.Plain,
 		message.TextBody,
 		message.HTMLBody,
 		message.Raw,
@@ -139,8 +218,8 @@ func (s *Store) InsertMessage(ctx context.Context, message Message, recipients [
 	}
 
 	for _, recipient := range recipients {
-		_, err = tx.ExecContext(ctx, `INSERT INTO recipients (message_id, email, type)
-            VALUES (?, ?, ?);`, message.ID, recipient.Email, recipient.Type)
+		_, err = tx.ExecContext(ctx, `INSERT INTO recipients (message_id, email, type, in_inbox)
+            VALUES (?, ?, ?, ?);`, message.ID, recipient.Email, recipient.Type, recipient.InInbox)
 		if err != nil {
 			return fmt.Errorf("insert recipient: %w", err)
 		}
@@ -148,16 +227,25 @@ func (s *Store) InsertMessage(ctx context.Context, message Message, recipients [
 
 	for _, attachment := range attachments {
 		_, err = tx.ExecContext(ctx, `INSERT INTO attachments
-            (message_id, filename, content_type, data, size)
-            VALUES (?, ?, ?, ?, ?);`,
+            (message_id, filename, content_type, content_id, data, size)
+            VALUES (?, ?, ?, ?, ?, ?);`,
 			message.ID,
 			attachment.Filename,
 			attachment.ContentType,
+			attachment.ContentID,
 			attachment.Data,
 			attachment.Size,
 		)
 		if err != nil {
 			return fmt.Errorf("insert attachment: %w", err)
+		}
+	}
+
+	if s.maxMessages > 0 {
+		_, err = tx.ExecContext(ctx, `DELETE FROM messages WHERE rowid IN (
+            SELECT rowid FROM messages ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?);`, s.maxMessages)
+		if err != nil {
+			return fmt.Errorf("prune messages: %w", err)
 		}
 	}
 
@@ -167,14 +255,30 @@ func (s *Store) InsertMessage(ctx context.Context, message Message, recipients [
 	return nil
 }
 
-func (s *Store) MarkMessageRead(ctx context.Context, email, messageID string, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO message_reads (message_id, email, read_at)
-        VALUES (?, ?, ?)
-        ON CONFLICT(message_id, email) DO UPDATE SET read_at = excluded.read_at;`,
-		messageID, email, now.Unix(),
-	)
+func (s *Store) MarkRead(ctx context.Context, email string, ids []string, now time.Time) error {
+	idList, err := json.Marshal(ids)
 	if err != nil {
-		return fmt.Errorf("mark message read: %w", err)
+		return fmt.Errorf("mark read: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT INTO message_reads (message_id, email, read_at)
+        SELECT id, ?, ? FROM messages WHERE id IN (SELECT value FROM json_each(?))
+        ON CONFLICT(message_id, email) DO NOTHING;`,
+		email, now.Unix(), string(idList))
+	if err != nil {
+		return fmt.Errorf("mark read: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) MarkUnread(ctx context.Context, email string, ids []string) error {
+	idList, err := json.Marshal(ids)
+	if err != nil {
+		return fmt.Errorf("mark unread: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx, `DELETE FROM message_reads
+        WHERE email = ? AND message_id IN (SELECT value FROM json_each(?));`, email, string(idList))
+	if err != nil {
+		return fmt.Errorf("mark unread: %w", err)
 	}
 	return nil
 }
@@ -185,7 +289,7 @@ func (s *Store) UnreadCounts(ctx context.Context, emails []string) (map[string]i
 		var total int64
 		err := s.db.QueryRowContext(ctx, `SELECT COUNT(1)
             FROM messages m
-            WHERE EXISTS (SELECT 1 FROM recipients r WHERE r.message_id = m.id AND r.email = ?)
+            WHERE EXISTS (SELECT 1 FROM recipients r WHERE r.message_id = m.id AND r.email = ? AND r.in_inbox = 1)
               AND NOT EXISTS (SELECT 1 FROM message_reads mr WHERE mr.message_id = m.id AND mr.email = ?);`,
 			email, email).Scan(&total)
 		if err != nil {
@@ -215,19 +319,22 @@ func (s *Store) ListMessages(ctx context.Context, email, box, search, sort strin
 	args := []any{}
 
 	switch box {
-	case "sent":
-		whereQuery = " WHERE m.from_email = ?"
+	case BoxAll:
+		whereQuery = " WHERE 1 = 1"
+	case BoxSent:
+		whereQuery = " WHERE m.from_email = ? AND m.in_sent = 1"
 		args = append(args, email)
 	default:
-		whereQuery = " WHERE EXISTS (SELECT 1 FROM recipients r WHERE r.message_id = m.id AND r.email = ?)"
+		whereQuery = " WHERE EXISTS (SELECT 1 FROM recipients r WHERE r.message_id = m.id AND r.email = ? AND r.in_inbox = 1)"
 		args = append(args, email)
 	}
 
 	search = strings.TrimSpace(search)
 	if search != "" {
-		whereQuery += " AND (m.subject LIKE ? OR m.from_email LIKE ? OR EXISTS (SELECT 1 FROM recipients r2 WHERE r2.message_id = m.id AND r2.email LIKE ?))"
-		term := "%" + search + "%"
-		args = append(args, term, term, term)
+		term := "%" + likeEscaper.Replace(search) + "%"
+		bccSearchable := box != BoxInbox
+		whereQuery += searchClause
+		args = append(args, term, term, term, term, term, bccSearchable)
 	}
 
 	countQuery := "SELECT COUNT(1)" + baseQuery + whereQuery
@@ -242,15 +349,16 @@ func (s *Store) ListMessages(ctx context.Context, email, box, search, sort strin
 		totalCount = int64(^uint32(0) >> 1)
 	}
 
-	orderBy := " ORDER BY m.created_at DESC, m.id DESC"
+	orderBy := " ORDER BY m.created_at DESC, m.rowid DESC"
 	switch sort {
 	case "oldest", "asc":
-		orderBy = " ORDER BY m.created_at ASC, m.id ASC"
+		orderBy = " ORDER BY m.created_at ASC, m.rowid ASC"
 	}
 
-	listQuery := `SELECT m.id, m.from_email, m.subject, m.created_at,
-		EXISTS(SELECT 1 FROM attachments a WHERE a.message_id = m.id) as has_attachments` + baseQuery + whereQuery + orderBy + " LIMIT ? OFFSET ?"
-	listArgs := append([]any{}, args...)
+	listQuery := `SELECT m.id, m.from_email, m.from_name, m.subject, substr(m.plain, 1, ?), m.created_at,
+		EXISTS(SELECT 1 FROM message_reads mr WHERE mr.message_id = m.id AND mr.email = ?),
+		EXISTS(SELECT 1 FROM attachments a WHERE a.message_id = m.id AND a.content_id = '')` + baseQuery + whereQuery + orderBy + " LIMIT ? OFFSET ?"
+	listArgs := append([]any{snippetLength, email}, args...)
 	listArgs = append(listArgs, limit, offset)
 
 	rows, err := s.db.QueryContext(ctx, listQuery, listArgs...)
@@ -267,8 +375,11 @@ func (s *Store) ListMessages(ctx context.Context, email, box, search, sort strin
 		if err := rows.Scan(
 			&summary.ID,
 			&summary.From,
+			&summary.FromName,
 			&summary.Subject,
+			&summary.Snippet,
 			&createdAt,
+			&summary.Read,
 			&summary.HasAttachments,
 		); err != nil {
 			return nil, 0, fmt.Errorf("scan message: %w", err)
@@ -295,16 +406,16 @@ func (s *Store) ListMessages(ctx context.Context, email, box, search, sort strin
 	return messages, int32(totalCount), nil
 }
 
-func (s *Store) GetMessage(ctx context.Context, email, id string) (Message, []Recipient, []Attachment, error) {
+func (s *Store) GetMessage(ctx context.Context, id string) (Message, []Recipient, []Attachment, error) {
 	var message Message
 	var createdAt int64
-	row := s.db.QueryRowContext(ctx, `SELECT id, from_email, subject, text_body, html_body, raw, raw_size, created_at
-        FROM messages
-        WHERE id = ? AND (from_email = ? OR EXISTS (SELECT 1 FROM recipients r WHERE r.message_id = messages.id AND r.email = ?));`,
-		id, email, email)
+	row := s.db.QueryRowContext(ctx, `SELECT id, from_email, from_name, envelope_from, subject, text_body, html_body, raw, raw_size, created_at
+        FROM messages WHERE id = ?;`, id)
 	if err := row.Scan(
 		&message.ID,
 		&message.From,
+		&message.FromName,
+		&message.EnvelopeFrom,
 		&message.Subject,
 		&message.TextBody,
 		&message.HTMLBody,
@@ -330,38 +441,45 @@ func (s *Store) GetMessage(ctx context.Context, email, id string) (Message, []Re
 	return message, recipients, attachments, nil
 }
 
-func (s *Store) DeleteMessage(ctx context.Context, email, id string) (bool, error) {
-	result, err := s.db.ExecContext(ctx, `DELETE FROM messages
-        WHERE id = ? AND (from_email = ? OR EXISTS (SELECT 1 FROM recipients r WHERE r.message_id = messages.id AND r.email = ?));`,
-		id, email, email)
+func (s *Store) DeleteMessages(ctx context.Context, email, box string, ids []string) (int64, error) {
+	idList, err := json.Marshal(ids)
 	if err != nil {
-		return false, fmt.Errorf("delete message: %w", err)
+		return 0, fmt.Errorf("delete messages: %w", err)
 	}
-	rows, err := result.RowsAffected()
+	query := `UPDATE recipients SET in_inbox = 0
+        WHERE email = ? AND in_inbox = 1 AND message_id IN (SELECT value FROM json_each(?));`
+	args := []any{email, string(idList)}
+	switch box {
+	case BoxAll:
+		query = `DELETE FROM messages WHERE id IN (SELECT value FROM json_each(?));`
+		args = []any{string(idList)}
+	case BoxSent:
+		query = `UPDATE messages SET in_sent = 0
+            WHERE from_email = ? AND in_sent = 1 AND id IN (SELECT value FROM json_each(?));`
+	}
+	result, err := s.db.ExecContext(ctx, query, args...)
 	if err != nil {
-		return false, fmt.Errorf("delete message: %w", err)
+		return 0, fmt.Errorf("delete messages: %w", err)
 	}
-	return rows > 0, nil
+	deleted, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("delete messages: %w", err)
+	}
+	return deleted, nil
 }
 
-func (s *Store) GetAttachment(ctx context.Context, email string, attachmentID int64) (Attachment, error) {
+func (s *Store) GetAttachment(ctx context.Context, messageID string, attachmentID int64) (Attachment, error) {
 	var attachment Attachment
-	row := s.db.QueryRowContext(ctx, `SELECT a.id, a.message_id, a.filename, a.content_type, a.data, a.size
-        FROM attachments a
-        JOIN messages m ON m.id = a.message_id
-        WHERE a.id = ? AND (m.from_email = ? OR EXISTS (SELECT 1 FROM recipients r WHERE r.message_id = m.id AND r.email = ?));`,
-		attachmentID, email, email)
-	if err := row.Scan(
+	err := s.db.QueryRowContext(ctx, `SELECT id, message_id, filename, content_type, data, size
+        FROM attachments WHERE id = ? AND message_id = ?;`, attachmentID, messageID).Scan(
 		&attachment.ID,
 		&attachment.MessageID,
 		&attachment.Filename,
 		&attachment.ContentType,
 		&attachment.Data,
 		&attachment.Size,
-	); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return Attachment{}, sql.ErrNoRows
-		}
+	)
+	if err != nil {
 		return Attachment{}, fmt.Errorf("get attachment: %w", err)
 	}
 	return attachment, nil
@@ -389,7 +507,7 @@ func (s *Store) getRecipients(ctx context.Context, messageID string) ([]Recipien
 }
 
 func (s *Store) getAttachments(ctx context.Context, messageID string) ([]Attachment, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, message_id, filename, content_type, size FROM attachments WHERE message_id = ? ORDER BY id;`, messageID)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, message_id, filename, content_type, content_id, size FROM attachments WHERE message_id = ? ORDER BY id;`, messageID)
 	if err != nil {
 		return nil, fmt.Errorf("get attachments: %w", err)
 	}
@@ -398,7 +516,7 @@ func (s *Store) getAttachments(ctx context.Context, messageID string) ([]Attachm
 	var attachments []Attachment
 	for rows.Next() {
 		var attachment Attachment
-		if err := rows.Scan(&attachment.ID, &attachment.MessageID, &attachment.Filename, &attachment.ContentType, &attachment.Size); err != nil {
+		if err := rows.Scan(&attachment.ID, &attachment.MessageID, &attachment.Filename, &attachment.ContentType, &attachment.ContentID, &attachment.Size); err != nil {
 			return nil, fmt.Errorf("get attachments: %w", err)
 		}
 		attachments = append(attachments, attachment)
@@ -415,7 +533,7 @@ func (s *Store) listRecipients(ctx context.Context, messageIDs []string) (map[st
 	}
 	placeholders := strings.Repeat("?,", len(messageIDs))
 	placeholders = strings.TrimSuffix(placeholders, ",")
-	query := fmt.Sprintf(`SELECT message_id, email, type FROM recipients WHERE message_id IN (%s);`, placeholders)
+	query := fmt.Sprintf(`SELECT message_id, email, type FROM recipients WHERE message_id IN (%s) ORDER BY id;`, placeholders)
 
 	args := make([]any, len(messageIDs))
 	for i, id := range messageIDs {

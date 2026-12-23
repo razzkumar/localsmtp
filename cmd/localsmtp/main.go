@@ -23,78 +23,71 @@ import (
 
 func main() {
 	_ = godotenv.Load()
-	cfg := config.Load()
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	ctx := context.Background()
-	db, err := store.Open(ctx, cfg.DBPath)
-	if err != nil {
-		logger.Error("open database", "error", err)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if err := run(ctx, config.Load(), logger); err != nil {
+		logger.Error("localsmtp stopped", "error", err)
 		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
+	db, err := store.Open(ctx, cfg.DBPath, cfg.MaxMessages)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
 	}
 	defer db.Close()
 
 	if err := db.EnsureSchema(ctx); err != nil {
-		logger.Error("ensure schema", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("ensure schema: %w", err)
 	}
 
 	authManager, err := auth.New(cfg.AuthSecret, 30*24*time.Hour)
 	if err != nil {
-		logger.Error("init auth", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("init auth: %w", err)
 	}
 	if cfg.AuthSecret == "" {
 		logger.Warn("AUTH_SECRET not set; sessions reset on restart")
 	}
 
-	hub := sse.NewHub()
-	apiServer := api.NewServer(cfg, db, authManager, hub, logger)
-
-	smtpAuthCfg := smtpserver.AuthConfig{
-		Enabled:  cfg.SMTPAuthEnabled,
-		Username: cfg.SMTPUsername,
-		Password: cfg.SMTPPassword,
-	}
-	if smtpAuthCfg.Enabled {
-		logger.Info("smtp auth enabled", "username", smtpAuthCfg.Username, "password", smtpAuthCfg.Password)
+	if cfg.SMTPAuthEnabled {
+		logger.Info("smtp auth enabled", "username", cfg.SMTPUsername)
 	} else {
 		logger.Warn("smtp auth disabled; server accepts unauthenticated connections")
 	}
 
-	smtpAddr := fmt.Sprintf(":%d", cfg.SMTPPort)
-	smtpSrv := smtpserver.New(db, hub, logger, smtpAddr, smtpAuthCfg)
-
-	httpAddr := fmt.Sprintf(":%d", cfg.HTTPPort)
+	hub := sse.NewHub()
+	smtpSrv := smtpserver.New(db, hub, logger, fmt.Sprintf(":%d", cfg.SMTPPort), smtpserver.AuthConfig{
+		Enabled:  cfg.SMTPAuthEnabled,
+		Username: cfg.SMTPUsername,
+		Password: cfg.SMTPPassword,
+	})
 	httpSrv := &http.Server{
-		Addr:    httpAddr,
-		Handler: apiServer,
+		Addr:              fmt.Sprintf(":%d", cfg.HTTPPort),
+		Handler:           api.NewServer(cfg, db, authManager, hub, logger),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	httpSrv.RegisterOnShutdown(hub.Close)
+
+	serverErrors := make(chan error, 2)
+	go func() {
+		serverErrors <- fmt.Errorf("smtp server: %w", smtpSrv.ListenAndServe())
+	}()
+	go func() {
+		logger.Info("http server listening", "addr", httpSrv.Addr)
+		serverErrors <- fmt.Errorf("http server: %w", httpSrv.ListenAndServe())
+	}()
+
+	var serverErr error
+	select {
+	case <-ctx.Done():
+	case serverErr = <-serverErrors:
 	}
 
-	go func() {
-		if err := smtpSrv.ListenAndServe(); err != nil {
-			logger.Error("smtp server stopped", "error", err)
-		}
-	}()
-
-	go func() {
-		logger.Info("http server listening", "addr", httpAddr)
-		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("http server stopped", "error", err)
-		}
-	}()
-
-	shutdown := make(chan os.Signal, 1)
-	signal.Notify(shutdown, syscall.SIGINT, syscall.SIGTERM)
-	<-shutdown
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-
-	if err := httpSrv.Shutdown(ctx); err != nil {
-		logger.Error("shutdown http", "error", err)
-	}
-	if err := smtpSrv.Close(); err != nil {
-		logger.Error("shutdown smtp", "error", err)
-	}
+	return errors.Join(serverErr, httpSrv.Shutdown(shutdownCtx), smtpSrv.Close())
 }

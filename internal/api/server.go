@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -10,9 +11,11 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"mime"
 	"net/http"
 	"net/smtp"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +28,15 @@ import (
 	webassets "github.io/razzkumar/localsmtp/web"
 )
 
+const (
+	maxBodyBytes = 25 << 20
+
+	contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src * 'unsafe-inline'; " +
+		"img-src * data: blob:; font-src * data:; media-src *; object-src 'none'; frame-ancestors 'none'"
+
+	uiMissingMessage = "UI not built. Run npm install && npm run build inside ./web."
+)
+
 type Server struct {
 	cfg      config.Config
 	store    *store.Store
@@ -32,14 +44,12 @@ type Server struct {
 	hub      *sse.Hub
 	logger   *slog.Logger
 	smtpAddr string
-	mux      *http.ServeMux
+	api      http.Handler
 	staticFS fs.FS
-	staticOK bool
 }
 
 func NewServer(cfg config.Config, store *store.Store, authManager *auth.Manager, hub *sse.Hub, logger *slog.Logger) *Server {
 	staticFS, err := webassets.Dist()
-	staticOK := err == nil
 	if err != nil {
 		logger.Warn("ui assets not embedded", "error", err)
 	}
@@ -51,25 +61,57 @@ func NewServer(cfg config.Config, store *store.Store, authManager *auth.Manager,
 		logger:   logger,
 		smtpAddr: fmt.Sprintf("127.0.0.1:%d", cfg.SMTPPort),
 		staticFS: staticFS,
-		staticOK: staticOK,
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/login", server.handleLogin)
-	mux.HandleFunc("/api/logout", server.handleLogout)
-	mux.HandleFunc("/api/me", server.handleMe)
-	mux.HandleFunc("/api/accounts", server.handleAccounts)
-	mux.HandleFunc("/api/messages", server.handleMessages)
-	mux.HandleFunc("/api/messages/", server.handleMessage)
-	mux.HandleFunc("/api/stream", server.handleStream)
-	mux.HandleFunc("/api/send", server.handleSend)
-	server.mux = mux
+	mux.HandleFunc("POST /api/login", server.handleLogin)
+	mux.HandleFunc("POST /api/logout", server.handleLogout)
+	mux.HandleFunc("GET /api/me", server.handleMe)
+	mux.HandleFunc("GET /api/accounts", server.handleAccounts)
+	mux.HandleFunc("GET /api/messages", server.withMailbox(server.handleMessages))
+	mux.HandleFunc("POST /api/messages/actions", server.withMailbox(server.handleMessageActions))
+	mux.HandleFunc("GET /api/messages/{id}", server.withMailbox(server.handleMessageDetail))
+	mux.HandleFunc("DELETE /api/messages/{id}", server.withMailbox(server.handleMessageDelete))
+	mux.HandleFunc("GET /api/messages/{id}/raw", server.withMailbox(server.handleMessageRaw))
+	mux.HandleFunc("GET /api/messages/{id}/attachments/{attachmentID}", server.withMailbox(server.handleAttachment))
+	mux.HandleFunc("GET /api/stream", server.handleStream)
+	mux.HandleFunc("POST /api/send", server.withMailbox(server.handleSend))
+	server.api = http.NewCrossOriginProtection().Handler(mux)
 	return server
 }
 
+type mailbox struct {
+	email string
+	box   string
+}
+
+func (s *Server) withMailbox(next func(http.ResponseWriter, *http.Request, mailbox)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		email, err := s.sessionEmailForRequest(r)
+		if err != nil {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		box := r.URL.Query().Get("box")
+		switch box {
+		case "":
+			box = store.BoxInbox
+		case store.BoxInbox, store.BoxSent, store.BoxAll:
+		default:
+			http.Error(w, "invalid box", http.StatusBadRequest)
+			return
+		}
+		next(w, r, mailbox{email: email, box: box})
+	}
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+
 	path := r.URL.Path
 	if strings.HasPrefix(path, "/api/") {
-		s.mux.ServeHTTP(w, r)
+		s.api.ServeHTTP(w, r)
 		return
 	}
 	if strings.HasPrefix(path, "/webhooks") {
@@ -93,13 +135,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
-	if !s.staticOK {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte("UI not built. Run npm install && npm run build inside ./web."))
-		return
-	}
-
 	cleaned := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
 	if cleaned == "" {
 		cleaned = "index.html"
@@ -121,9 +156,7 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.WriteHeader(http.StatusNotFound)
-	_, _ = w.Write([]byte("UI not built. Run npm install && npm run build inside ./web."))
+	s.respondText(w, http.StatusNotFound, uiMissingMessage)
 }
 
 func (s *Server) serveEmbeddedFile(w http.ResponseWriter, r *http.Request, name string) bool {
@@ -153,15 +186,10 @@ func (s *Server) serveEmbeddedFile(w http.ResponseWriter, r *http.Request, name 
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
 	var payload struct {
 		Email string `json:"email"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-		http.Error(w, "invalid JSON", http.StatusBadRequest)
+	if !decodeJSON(w, r, &payload) {
 		return
 	}
 	email, err := auth.NormalizeEmail(payload.Email)
@@ -191,10 +219,6 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     s.auth.CookieName(),
 		Value:    "",
@@ -207,10 +231,6 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
 	emails, err := s.sessionEmails(r)
 	if err != nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -220,10 +240,6 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
 	emails, err := s.sessionEmails(r)
 	if err != nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -244,30 +260,13 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 	s.respondJSON(w, http.StatusOK, map[string]any{"accounts": accounts})
 }
 
-func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	email, err := s.sessionEmailForRequest(r)
-	if err != nil {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	box := r.URL.Query().Get("box")
-	if box == "" {
-		box = "inbox"
-	}
-	if box != "inbox" && box != "sent" {
-		http.Error(w, "invalid box", http.StatusBadRequest)
-		return
-	}
+func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request, mb mailbox) {
 	search := strings.TrimSpace(r.URL.Query().Get("search"))
 	params := pagination.GetPaginationParams(r.URL.Query())
 	messages, total, err := s.store.ListMessages(
 		r.Context(),
-		email,
-		box,
+		mb.email,
+		mb.box,
 		search,
 		params.Sort,
 		params.Offset,
@@ -300,66 +299,42 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		NextPage: nextPage,
 	}
 	for _, msg := range messages {
-		response.Messages = append(response.Messages, toSummary(msg))
+		response.Messages = append(response.Messages, toSummary(msg, mb.box))
 	}
 	s.respondJSON(w, http.StatusOK, response)
 }
 
-func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
-	email, err := s.sessionEmailForRequest(r)
+func (s *Server) handleMessageActions(w http.ResponseWriter, r *http.Request, mb mailbox) {
+	var payload struct {
+		Action string   `json:"action"`
+		IDs    []string `json:"ids"`
+	}
+	if !decodeJSON(w, r, &payload) {
+		return
+	}
+	var err error
+	switch payload.Action {
+	case "read":
+		err = s.store.MarkRead(r.Context(), mb.email, payload.IDs, time.Now())
+	case "unread":
+		err = s.store.MarkUnread(r.Context(), mb.email, payload.IDs)
+	case "delete":
+		_, err = s.store.DeleteMessages(r.Context(), mb.email, mb.box, payload.IDs)
+	default:
+		http.Error(w, "invalid action", http.StatusBadRequest)
+		return
+	}
 	if err != nil {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		s.logger.Error("message action", "action", payload.Action, "error", err)
+		http.Error(w, "unable to update messages", http.StatusInternalServerError)
 		return
 	}
-
-	path := strings.TrimPrefix(r.URL.Path, "/api/messages/")
-	parts := strings.Split(path, "/")
-	if len(parts) == 0 || parts[0] == "" {
-		http.NotFound(w, r)
-		return
-	}
-	id := parts[0]
-
-	if len(parts) == 1 {
-		switch r.Method {
-		case http.MethodGet:
-			s.handleMessageDetail(w, r, email, id)
-		case http.MethodDelete:
-			s.handleMessageDelete(w, r, email, id)
-		default:
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		}
-		return
-	}
-
-	if len(parts) == 2 && parts[1] == "raw" {
-		if r.Method != http.MethodGet {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		s.handleMessageRaw(w, r, email, id)
-		return
-	}
-
-	if len(parts) == 3 && parts[1] == "attachments" {
-		if r.Method != http.MethodGet {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		attachmentID, err := strconv.ParseInt(parts[2], 10, 64)
-		if err != nil {
-			http.Error(w, "invalid attachment id", http.StatusBadRequest)
-			return
-		}
-		s.handleAttachment(w, r, email, attachmentID)
-		return
-	}
-
-	http.NotFound(w, r)
+	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) handleMessageDetail(w http.ResponseWriter, r *http.Request, email, id string) {
-	message, recipients, attachments, err := s.store.GetMessage(r.Context(), email, id)
+func (s *Server) handleMessageDetail(w http.ResponseWriter, r *http.Request, mb mailbox) {
+	id := r.PathValue("id")
+	message, recipients, attachments, err := s.store.GetMessage(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return
@@ -371,31 +346,33 @@ func (s *Server) handleMessageDetail(w http.ResponseWriter, r *http.Request, ema
 		http.Error(w, "unable to load message", http.StatusInternalServerError)
 		return
 	}
-	if recipientIncludes(recipients, email) {
-		if err := s.store.MarkMessageRead(r.Context(), email, id, time.Now()); err != nil {
-			s.logger.Warn("mark message read", "error", err)
-		}
+	if err := s.store.MarkRead(r.Context(), mb.email, []string{id}, time.Now()); err != nil {
+		s.logger.Warn("mark message read", "error", err)
 	}
 
 	detail := messageDetail{
-		ID:          message.ID,
-		From:        message.From,
-		Subject:     message.Subject,
-		Text:        message.TextBody,
-		HTML:        message.HTMLBody,
-		CreatedAt:   message.CreatedAt.UTC().Format(time.RFC3339),
-		RawSize:     message.RawSize,
-		To:          []string{},
-		Cc:          []string{},
-		Bcc:         []string{},
-		Attachments: []attachmentSummary{},
+		ID:           message.ID,
+		From:         message.From,
+		FromName:     message.FromName,
+		EnvelopeFrom: message.EnvelopeFrom,
+		Subject:      message.Subject,
+		Text:         message.TextBody,
+		HTML:         message.HTMLBody,
+		CreatedAt:    message.CreatedAt.UTC().Format(time.RFC3339),
+		RawSize:      message.RawSize,
+		To:           []string{},
+		Cc:           []string{},
+		Bcc:          []string{},
+		Attachments:  []attachmentSummary{},
 	}
 	for _, recipient := range recipients {
 		switch recipient.Type {
 		case "cc":
 			detail.Cc = append(detail.Cc, recipient.Email)
 		case "bcc":
-			detail.Bcc = append(detail.Bcc, recipient.Email)
+			if mb.box != store.BoxInbox || recipient.Email == mb.email {
+				detail.Bcc = append(detail.Bcc, recipient.Email)
+			}
 		default:
 			detail.To = append(detail.To, recipient.Email)
 		}
@@ -405,14 +382,15 @@ func (s *Server) handleMessageDetail(w http.ResponseWriter, r *http.Request, ema
 			ID:          attachment.ID,
 			Filename:    attachment.Filename,
 			ContentType: attachment.ContentType,
+			ContentID:   attachment.ContentID,
 			Size:        attachment.Size,
 		})
 	}
 	s.respondJSON(w, http.StatusOK, detail)
 }
 
-func (s *Server) handleMessageRaw(w http.ResponseWriter, r *http.Request, email, id string) {
-	message, _, _, err := s.store.GetMessage(r.Context(), email, id)
+func (s *Server) handleMessageRaw(w http.ResponseWriter, r *http.Request, _ mailbox) {
+	message, _, _, err := s.store.GetMessage(r.Context(), r.PathValue("id"))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			http.Error(w, "not found", http.StatusNotFound)
@@ -422,13 +400,18 @@ func (s *Server) handleMessageRaw(w http.ResponseWriter, r *http.Request, email,
 		return
 	}
 	w.Header().Set("Content-Type", "message/rfc822")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=message-%s.eml", message.ID))
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=message-%s.eml", message.ID))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(message.Raw)
 }
 
-func (s *Server) handleAttachment(w http.ResponseWriter, r *http.Request, email string, attachmentID int64) {
-	attachment, err := s.store.GetAttachment(r.Context(), email, attachmentID)
+func (s *Server) handleAttachment(w http.ResponseWriter, r *http.Request, _ mailbox) {
+	attachmentID, err := strconv.ParseInt(r.PathValue("attachmentID"), 10, 64)
+	if err != nil {
+		http.Error(w, "invalid attachment id", http.StatusBadRequest)
+		return
+	}
+	attachment, err := s.store.GetAttachment(r.Context(), r.PathValue("id"), attachmentID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			http.Error(w, "not found", http.StatusNotFound)
@@ -438,18 +421,19 @@ func (s *Server) handleAttachment(w http.ResponseWriter, r *http.Request, email 
 		return
 	}
 	w.Header().Set("Content-Type", attachment.ContentType)
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", attachment.Filename))
+	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": attachment.Filename})
+	w.Header().Set("Content-Disposition", cmp.Or(disposition, "attachment"))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(attachment.Data)
 }
 
-func (s *Server) handleMessageDelete(w http.ResponseWriter, r *http.Request, email, id string) {
-	deleted, err := s.store.DeleteMessage(r.Context(), email, id)
+func (s *Server) handleMessageDelete(w http.ResponseWriter, r *http.Request, mb mailbox) {
+	deleted, err := s.store.DeleteMessages(r.Context(), mb.email, mb.box, []string{r.PathValue("id")})
 	if err != nil {
 		http.Error(w, "unable to delete", http.StatusInternalServerError)
 		return
 	}
-	if !deleted {
+	if deleted == 0 {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
@@ -457,12 +441,7 @@ func (s *Server) handleMessageDelete(w http.ResponseWriter, r *http.Request, ema
 }
 
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	emails, err := s.sessionEmails(r)
-	if err != nil {
+	if _, err := s.sessionEmails(r); err != nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -475,34 +454,8 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
-	ctx := r.Context()
-	combined := make(chan []byte, 16)
-	unsubscribers := make([]func(), 0, len(emails))
-	for _, email := range emails {
-		ch, unsubscribe := s.hub.Subscribe(email)
-		unsubscribers = append(unsubscribers, unsubscribe)
-		go func(input <-chan []byte) {
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case payload, ok := <-input:
-					if !ok {
-						return
-					}
-					select {
-					case combined <- payload:
-					default:
-					}
-				}
-			}
-		}(ch)
-	}
-	defer func() {
-		for _, unsubscribe := range unsubscribers {
-			unsubscribe()
-		}
-	}()
+	events, unsubscribe := s.hub.Subscribe()
+	defer unsubscribe()
 
 	_, _ = w.Write([]byte("event: ready\ndata: {}\n\n"))
 	flusher.Flush()
@@ -513,7 +466,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case payload := <-combined:
+		case payload, open := <-events:
+			if !open {
+				return
+			}
 			_, _ = w.Write(payload)
 			flusher.Flush()
 		case <-ticker.C:
@@ -523,20 +479,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	email, err := s.sessionEmailForRequest(r)
-	if err != nil {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-
+func (s *Server) handleSend(w http.ResponseWriter, r *http.Request, mb mailbox) {
 	var payload sendRequest
-	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-		http.Error(w, "invalid JSON", http.StatusBadRequest)
+	if !decodeJSON(w, r, &payload) {
 		return
 	}
 	recipients := normalizeRecipients(payload.To)
@@ -552,13 +497,13 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	raw := buildOutboundMessage(email, recipients, subject, textBody, htmlBody)
+	raw := buildOutboundMessage(mb.email, recipients, subject, textBody, htmlBody)
 	var auth smtp.Auth
 	if s.cfg.SMTPAuthEnabled {
 		host, _, _ := strings.Cut(s.smtpAddr, ":")
 		auth = smtp.PlainAuth("", s.cfg.SMTPUsername, s.cfg.SMTPPassword, host)
 	}
-	if err := smtp.SendMail(s.smtpAddr, auth, email, recipients, raw); err != nil {
+	if err := smtp.SendMail(s.smtpAddr, auth, mb.email, recipients, raw); err != nil {
 		s.logger.Error("send mail", "error", err)
 		http.Error(w, "unable to send mail", http.StatusBadRequest)
 		return
@@ -587,12 +532,10 @@ func (s *Server) sessionEmailForRequest(r *http.Request) (string, error) {
 	if requested == "" {
 		return emails[0], nil
 	}
-	for _, email := range emails {
-		if email == requested {
-			return requested, nil
-		}
+	if !slices.Contains(emails, requested) {
+		return "", errors.New("invalid session email")
 	}
-	return "", errors.New("invalid session email")
+	return requested, nil
 }
 
 func (s *Server) setSessionCookie(w http.ResponseWriter, value string, now time.Time) {
@@ -608,6 +551,14 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, value string, now time.
 	})
 }
 
+func decodeJSON(w http.ResponseWriter, r *http.Request, target any) bool {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(target); err != nil {
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
 func (s *Server) respondJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
@@ -618,7 +569,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	s.respondText(w, http.StatusOK, "ok")
 }
 
-func (s *Server) handleReady(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.Ping(r.Context()); err != nil {
+		s.respondText(w, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
 	s.respondText(w, http.StatusOK, "ready")
 }
 
@@ -635,30 +590,36 @@ func (s *Server) respondText(w http.ResponseWriter, status int, payload string) 
 type messageSummary struct {
 	ID             string   `json:"id"`
 	From           string   `json:"from"`
+	FromName       string   `json:"fromName"`
 	To             []string `json:"to"`
 	Subject        string   `json:"subject"`
+	Snippet        string   `json:"snippet"`
 	CreatedAt      string   `json:"createdAt"`
+	Read           bool     `json:"read"`
 	HasAttachments bool     `json:"hasAttachments"`
 }
 
 type messageDetail struct {
-	ID          string              `json:"id"`
-	From        string              `json:"from"`
-	To          []string            `json:"to"`
-	Cc          []string            `json:"cc"`
-	Bcc         []string            `json:"bcc"`
-	Subject     string              `json:"subject"`
-	Text        string              `json:"text"`
-	HTML        string              `json:"html"`
-	CreatedAt   string              `json:"createdAt"`
-	RawSize     int64               `json:"rawSize"`
-	Attachments []attachmentSummary `json:"attachments"`
+	ID           string              `json:"id"`
+	From         string              `json:"from"`
+	FromName     string              `json:"fromName"`
+	EnvelopeFrom string              `json:"envelopeFrom"`
+	To           []string            `json:"to"`
+	Cc           []string            `json:"cc"`
+	Bcc          []string            `json:"bcc"`
+	Subject      string              `json:"subject"`
+	Text         string              `json:"text"`
+	HTML         string              `json:"html"`
+	CreatedAt    string              `json:"createdAt"`
+	RawSize      int64               `json:"rawSize"`
+	Attachments  []attachmentSummary `json:"attachments"`
 }
 
 type attachmentSummary struct {
 	ID          int64  `json:"id"`
 	Filename    string `json:"filename"`
 	ContentType string `json:"contentType"`
+	ContentID   string `json:"contentId"`
 	Size        int64  `json:"size"`
 }
 
@@ -669,17 +630,23 @@ type sendRequest struct {
 	HTML    string   `json:"html"`
 }
 
-func toSummary(msg store.MessageSummary) messageSummary {
-	toList := []string{}
-	if msg.RecipientGroups != nil {
-		toList = append(toList, msg.RecipientGroups["to"]...)
+func toSummary(msg store.MessageSummary, box string) messageSummary {
+	to := slices.Clone(msg.RecipientGroups["to"])
+	if box != store.BoxInbox {
+		to = slices.Concat(to, msg.RecipientGroups["cc"], msg.RecipientGroups["bcc"])
+	}
+	if to == nil {
+		to = []string{}
 	}
 	return messageSummary{
 		ID:             msg.ID,
 		From:           msg.From,
-		To:             toList,
+		FromName:       msg.FromName,
+		To:             to,
 		Subject:        msg.Subject,
+		Snippet:        msg.Snippet,
 		CreatedAt:      msg.CreatedAt.UTC().Format(time.RFC3339),
+		Read:           msg.Read,
 		HasAttachments: msg.HasAttachments,
 	}
 }
@@ -749,15 +716,6 @@ func sanitizeHeader(value string) string {
 	cleaned := strings.ReplaceAll(value, "\r", "")
 	cleaned = strings.ReplaceAll(cleaned, "\n", "")
 	return strings.TrimSpace(cleaned)
-}
-
-func recipientIncludes(recipients []store.Recipient, email string) bool {
-	for _, recipient := range recipients {
-		if recipient.Email == email {
-			return true
-		}
-	}
-	return false
 }
 
 func uniqueEmails(emails []string) []string {

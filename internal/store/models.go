@@ -9,19 +9,23 @@ type User struct {
 }
 
 type Message struct {
-	ID        string
-	From      string
-	Subject   string
-	TextBody  string
-	HTMLBody  string
-	Raw       []byte
-	RawSize   int64
-	CreatedAt time.Time
+	ID           string
+	From         string
+	FromName     string
+	EnvelopeFrom string
+	Subject      string
+	Plain        string
+	TextBody     string
+	HTMLBody     string
+	Raw          []byte
+	RawSize      int64
+	CreatedAt    time.Time
 }
 
 type Recipient struct {
-	Email string
-	Type  string
+	Email   string
+	Type    string
+	InInbox bool
 }
 
 type Attachment struct {
@@ -29,6 +33,7 @@ type Attachment struct {
 	MessageID   string
 	Filename    string
 	ContentType string
+	ContentID   string
 	Data        []byte
 	Size        int64
 }
@@ -36,8 +41,11 @@ type Attachment struct {
 type MessageSummary struct {
 	ID              string
 	From            string
+	FromName        string
 	Subject         string
+	Snippet         string
 	CreatedAt       time.Time
+	Read            bool
 	HasAttachments  bool
 	RecipientGroups map[string][]string
 }
