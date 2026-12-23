@@ -237,27 +237,47 @@ func TestSendFromTheApp(t *testing.T) {
 	}
 }
 
-func TestResponsesBlockForeignScriptsAndSites(t *testing.T) {
+func TestResponsesOnlyAllowOwnScripts(t *testing.T) {
 	a := start(t)
 	defer a.stop(t)
-	client := a.login(t, "me@x.com")
-	response := a.call(t, client, "GET", "/health", nil, nil)
+	response := a.call(t, http.DefaultClient, "GET", "/health", nil, nil)
 	if policy := response.Header.Get("Content-Security-Policy"); !strings.Contains(policy, "script-src 'self';") {
 		t.Errorf("content security policy = %q", policy)
 	}
+}
 
-	request, err := http.NewRequestWithContext(t.Context(), "POST", a.url+"/api/logout", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	request.Header.Set("Sec-Fetch-Site", "cross-site")
-	rejected, err := client.Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rejected.Body.Close()
-	if rejected.StatusCode != http.StatusForbidden {
-		t.Errorf("cross-site request got %d", rejected.StatusCode)
+func TestCrossSiteWrites(t *testing.T) {
+	a := start(t)
+	defer a.stop(t)
+	for name, test := range map[string]struct {
+		method, path, contentType, header, value string
+		want                                     int
+	}{
+		"form post from another site":           {"POST", "/api/login", "text/plain", "Sec-Fetch-Site", "cross-site", http.StatusForbidden},
+		"form post from another local port":     {"POST", "/api/login", "text/plain", "Sec-Fetch-Site", "same-site", http.StatusForbidden},
+		"form post without fetch metadata":      {"POST", "/api/login", "text/plain", "Origin", "http://mail.lan", http.StatusForbidden},
+		"empty post from another site":          {"POST", "/api/logout", "", "Sec-Fetch-Site", "cross-site", http.StatusForbidden},
+		"permission request from another site":  {"OPTIONS", "/api/login", "", "Origin", "http://mail.lan", http.StatusMethodNotAllowed},
+		"own app behind a host-rewriting proxy": {"POST", "/api/login", "application/json", "Origin", "http://mail.lan", http.StatusOK},
+		"script without browser headers":        {"POST", "/api/login", "", "Accept", "*/*", http.StatusOK},
+	} {
+		request, err := http.NewRequestWithContext(t.Context(), test.method, a.url+test.path, strings.NewReader(`{"email":"me@x.com"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Content-Type", test.contentType)
+		request.Header.Set(test.header, test.value)
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if response.StatusCode != test.want {
+			t.Errorf("%s got %d, want %d", name, response.StatusCode, test.want)
+		}
+		if allowed := response.Header.Get("Access-Control-Allow-Origin"); allowed != "" {
+			t.Errorf("%s allows origin %q", name, allowed)
+		}
 	}
 }
 

@@ -75,8 +75,24 @@ func NewServer(cfg config.Config, store *store.Store, authManager *auth.Manager,
 	mux.HandleFunc("GET /api/messages/{id}/attachments/{attachmentID}", server.withMailbox(server.handleAttachment))
 	mux.HandleFunc("GET /api/stream", server.handleStream)
 	mux.HandleFunc("POST /api/send", server.withMailbox(server.handleSend))
-	server.api = http.NewCrossOriginProtection().Handler(mux)
+	server.api = blockCrossSiteWrites(mux)
 	return server
+}
+
+func blockCrossSiteWrites(next http.Handler) http.Handler {
+	protection := http.NewCrossOriginProtection()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := protection.Check(r); err != nil && !browserAsksBeforeSendingCrossOrigin(r) {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func browserAsksBeforeSendingCrossOrigin(r *http.Request) bool {
+	mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	return r.Method == http.MethodDelete || mediaType == "application/json"
 }
 
 type mailbox struct {
