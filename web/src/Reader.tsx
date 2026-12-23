@@ -209,7 +209,10 @@ function EmailFrame({ message, phoneWidth }: { message: MessageDetail; phoneWidt
 
   const forwardShortcuts = (event: SyntheticEvent<HTMLIFrameElement>) => {
     event.currentTarget.contentDocument?.addEventListener("keydown", (key) => {
-      window.dispatchEvent(new KeyboardEvent("keydown", key));
+      const handled = !window.dispatchEvent(new KeyboardEvent("keydown", key));
+      if (handled) {
+        key.preventDefault();
+      }
     });
   };
 

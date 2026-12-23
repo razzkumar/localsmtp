@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildRoute, emailDocument, forwardDraft, parseRoute, replyDraft } from "./lib.ts";
+import { buildRoute, emailDocument, forwardDraft, outgoingBody, parseRoute, replyDraft } from "./lib.ts";
 import type { Attachment, MessageDetail } from "./types.ts";
 
 const emails = ["me@x.com", "a+b/c@x.com"];
@@ -35,7 +35,7 @@ test("inline images point at their own attachment", () => {
 test("reply and forward drafts", () => {
   const message = {
     from: "you@x.com", fromName: "You", to: ["me@x.com"], subject: "Re: Hi", text: "one\r\ntwo\r\n", html: "<p>one</p>",
-    createdAt: "2026-01-02T03:04:05Z",
+    createdAt: "2026-01-02T03:04:05Z", attachments: [],
   } as MessageDetail;
   const reply = replyDraft(message, "me@x.com");
   assert.equal(reply.to, "you@x.com");
@@ -45,5 +45,12 @@ test("reply and forward drafts", () => {
   const forward = forwardDraft(message);
   assert.equal(forward.to, "");
   assert.equal(forward.subject, "Fwd: Re: Hi");
-  assert.equal(forward.html, "<p>one</p>");
+  const sent = outgoingBody({ ...forward, text: `see <this>${forward.text}` });
+  for (const body of [sent.text, sent.html]) {
+    assert.match(body, /^.*see (<|&lt;)this(>|&gt;)\n\n-+ Forwarded message -+\nFrom: You/);
+  }
+  assert.ok(sent.text.endsWith("one\r\ntwo\r\n"));
+  assert.ok(sent.html.endsWith("<p>one</p>"));
+  assert.equal(outgoingBody(forwardDraft({ ...message, html: "" })).html, "");
+  assert.deepEqual(outgoingBody({ ...reply, html: "<b>x</b>" }), { text: reply.text, html: "<b>x</b>" });
 });

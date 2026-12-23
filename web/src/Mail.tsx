@@ -60,7 +60,7 @@ export function Mail({ user, onUserChange }: { user: User; onUserChange: (user: 
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [revision, setRevision] = useState(0);
-  const [draft, setDraft] = useState<Draft | null>(null);
+  const [compose, setCompose] = useState<{ from: string; draft: Draft } | null>(null);
   const [dialog, setDialog] = useState<"mailbox" | "shortcuts" | null>(null);
   const [pendingDelete, setPendingDelete] = useState<string[] | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -180,11 +180,11 @@ export function Mail({ user, onUserChange }: { user: User; onUserChange: (user: 
   }, [id, listReady]);
 
   const openCompose = (next: Draft) => {
-    if (draft) {
+    if (compose) {
       document.getElementById("compose-to")?.focus();
       return;
     }
-    setDraft(next);
+    setCompose({ from: email, draft: next });
   };
 
   const backToList = () => navigate(buildRoute(email, box));
@@ -305,6 +305,7 @@ export function Mail({ user, onUserChange }: { user: User; onUserChange: (user: 
             onChange={(event) => {
               setQuery(event.target.value);
               if (id) {
+                lastOpened.current = null;
                 backToList();
               }
             }}
@@ -364,18 +365,18 @@ export function Mail({ user, onUserChange }: { user: User; onUserChange: (user: 
         </section>
       </main>
 
-      {!draft && !id && (
+      {!compose && !id && (
         <button type="button" className="button primary compose-fab" aria-label="Compose" onClick={() => openCompose(emptyDraft)}>
           <Icon name="compose" />
         </button>
       )}
-      {draft && (
+      {compose && (
         <Compose
-          from={email}
-          initial={draft}
-          onClose={() => setDraft(null)}
+          from={compose.from}
+          initial={compose.draft}
+          onClose={() => setCompose(null)}
           onSent={() => {
-            setDraft(null);
+            setCompose(null);
             setToast("Message sent.");
           }}
         />
