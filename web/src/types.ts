@@ -61,4 +61,5 @@ export type Draft = {
   subject: string;
   text: string;
   html: string;
+  original: { text: string; html: string; hasAttachments: boolean } | null;
 };

@@ -1,3 +1,4 @@
+import { outgoingBody } from "./lib";
 import type { AccountSummary, Box, Draft, MessageAction, MessageDetail, MessagePage, User } from "./types";
 
 export class ApiError extends Error {
@@ -86,7 +87,8 @@ export async function updateMessages(email: string, box: Box, action: MessageAct
 
 export async function sendMessage(email: string, draft: Draft): Promise<void> {
   await post(`/api/send?${new URLSearchParams({ email })}`, {
-    ...draft,
+    ...outgoingBody(draft),
+    subject: draft.subject,
     to: draft.to.split(",").map((address) => address.trim()).filter(Boolean),
   });
 }

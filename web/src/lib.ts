@@ -69,7 +69,7 @@ export function formatBytes(size: number): string {
   return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export const emptyDraft: Draft = { to: "", subject: "", text: "", html: "" };
+export const emptyDraft: Draft = { to: "", subject: "", text: "", html: "", original: null };
 
 export function replyDraft(message: MessageDetail, self: string): Draft {
   const to = message.from === self ? message.to.join(", ") : message.from;
@@ -93,9 +93,24 @@ export function forwardDraft(message: MessageDetail): Draft {
   return {
     ...emptyDraft,
     subject: withPrefix("Fwd:", message.subject),
-    text: `\n\n${header}\n\n${message.text}`,
-    html: message.html,
+    text: `\n\n${header}`,
+    original: { text: message.text, html: message.html, hasAttachments: message.attachments.length > 0 },
   };
+}
+
+export function outgoingBody({ text, html, original }: Draft): { text: string; html: string } {
+  if (!original) {
+    return { text, html };
+  }
+  const note = `<div style="white-space:pre-wrap">${escapeHTML(text)}</div><br>`;
+  return {
+    text: `${text}\n\n${original.text}`,
+    html: original.html && note + original.html,
+  };
+}
+
+function escapeHTML(text: string): string {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
 function withPrefix(prefix: string, subject: string): string {

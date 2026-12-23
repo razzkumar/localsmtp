@@ -562,7 +562,9 @@ input[type="checkbox"] {
 }
 
 .message-header {
+  max-height: 50%;
   flex: none;
+  overflow-y: auto;
   padding: 18px 24px 12px;
   border-bottom: 1px solid var(--line);
 }
@@ -819,8 +821,9 @@ input[type="checkbox"] {
   resize: none;
 }
 
-.compose .error {
+.compose :is(.error, .compose-original) {
   padding: 8px 16px 0;
+  font-size: 13px;
 }
 
 .compose footer {

@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type KeyboardEvent } from "react";
+import { useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { sendMessage } from "./api";
 import type { Draft } from "./types";
 import { errorMessage, IconButton } from "./ui";
@@ -24,16 +24,21 @@ export function Compose({
   const [format, setFormat] = useState<"text" | "html">("text");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const inFlight = useRef(false);
 
-  const update = (field: keyof Draft) => (event: { target: { value: string } }) =>
+  const update = (field: "to" | "subject" | "text" | "html") => (event: { target: { value: string } }) =>
     setDraft((current) => ({ ...current, [field]: event.target.value }));
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
+    if (inFlight.current) {
+      return;
+    }
     if (!draft.text.trim() && !draft.html.trim()) {
       setError("Write a text or HTML body first.");
       return;
     }
+    inFlight.current = true;
     setSending(true);
     setError(null);
     try {
@@ -42,6 +47,7 @@ export function Compose({
     } catch (failure) {
       setError(errorMessage(failure));
       setSending(false);
+      inFlight.current = false;
     }
   };
 
@@ -87,15 +93,23 @@ export function Compose({
           autoFocus={Boolean(initial.to)}
           ref={placeCaretAtStart}
         />
+        {draft.original && (
+          <p className="compose-original muted">
+            The original message is added below your note
+            {draft.original.hasAttachments && ", without its attachments and embedded images"}.
+          </p>
+        )}
         {error && <p className="error" role="alert">{error}</p>}
         <footer>
           <button type="submit" className="button primary" disabled={sending}>
             {sending ? "Sending…" : "Send"}
           </button>
-          <div className="segments" role="group" aria-label="Body format">
-            <button type="button" aria-pressed={format === "text"} onClick={() => setFormat("text")}>Text</button>
-            <button type="button" aria-pressed={format === "html"} onClick={() => setFormat("html")}>HTML</button>
-          </div>
+          {!draft.original && (
+            <div className="segments" role="group" aria-label="Body format">
+              <button type="button" aria-pressed={format === "text"} onClick={() => setFormat("text")}>Text</button>
+              <button type="button" aria-pressed={format === "html"} onClick={() => setFormat("html")}>HTML</button>
+            </div>
+          )}
           <span className="muted">Stays inside LocalSMTP</span>
         </footer>
       </form>
