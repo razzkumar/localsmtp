@@ -46,9 +46,11 @@ npm run dev
 localsmtp/
 ├── cmd/localsmtp/     # Application entry point
 ├── internal/          # Internal packages
+│   ├── api/           # HTTP server and handlers
+│   ├── auth/          # Session cookies
 │   ├── config/        # Configuration loading
-│   ├── server/        # HTTP server and handlers
-│   ├── smtp/          # SMTP server
+│   ├── smtpserver/    # SMTP server and message parsing
+│   ├── sse/           # Live update events
 │   └── store/         # SQLite storage layer
 ├── web/               # React frontend
 │   ├── src/           # Source files
@@ -91,7 +93,11 @@ Before submitting a PR:
    go build ./cmd/localsmtp
    ```
 
-2. Test your changes manually by running the application
+2. Run the tests:
+   ```bash
+   go test -race ./...
+   cd web && npm test
+   ```
 
 3. Verify Docker builds work:
    ```bash

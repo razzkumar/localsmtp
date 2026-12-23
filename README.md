@@ -5,12 +5,14 @@ A lightweight SMTP capture server for local development and testing. Catch all o
 ## Features
 
 - **SMTP Server** - Captures all emails on port 2025
-- **Web Interface** - Modern React UI to browse captured emails
+- **Web Interface** - Familiar mail client with light and dark themes that also works on phones
 - **Email-only Login** - No passwords, just enter any email address
-- **Per-user Views** - Inbox and sent views based on your login email
-- **Real-time Updates** - Live email notifications via Server-Sent Events
-- **Attachments** - Full support for email attachments
-- **Search** - Find emails by subject, sender, or recipient
+- **Per-user Mailboxes** - Separate inbox, sent mail and read state for every address, plus an All mail view
+- **Safe HTML Preview** - Emails render in a sandbox with scripts blocked, at desktop or phone width
+- **Real-time Updates** - New mail appears as it arrives
+- **Attachments** - Full support for attachments and inline images
+- **Search** - Find emails by subject, address, or message text
+- **Keyboard Shortcuts** - `j`/`k` to move, `c` to compose, `?` for the full list
 - **SQLite Storage** - Lightweight persistence (or in-memory mode)
 - **Single Binary** - No external dependencies, easy deployment
 - **Docker Ready** - Multi-arch images for amd64 and arm64
@@ -67,7 +69,7 @@ go run ./cmd/localsmtp
 1. Start LocalSMTP using one of the methods above
 2. Open http://localhost:3025 in your browser
 3. Log in with any email address (e.g., `dev@example.com`)
-4. Configure your application to use `localhost:2025` as the SMTP server
+4. Configure your application to use `localhost:2025` as the SMTP server, with username `localsmtp` and password `localsmtp`
 5. Send test emails - they'll appear in your LocalSMTP inbox
 
 ### Configuration
@@ -80,6 +82,17 @@ LocalSMTP is configured via environment variables. Create a `.env` file or set t
 | `SMTP_PORT` | `2025` | SMTP server port |
 | `DB_PATH` | _(empty)_ | SQLite database path. Empty = in-memory (no persistence) |
 | `AUTH_SECRET` | _(empty)_ | Secret for signing session cookies. Set this in production |
+| `SMTP_AUTH_ENABLED` | `true` | Require a username and password over SMTP. Set to `false` to accept mail without them |
+| `SMTP_USERNAME` | `localsmtp` | SMTP username |
+| `SMTP_PASSWORD` | `localsmtp` | SMTP password |
+| `MAX_MESSAGES` | `0` | Keep only the newest N messages. `0` keeps everything |
+
+### Mailboxes and deleting
+
+- A message lands in the inbox of every address it was delivered to over SMTP. Bcc recipients are hidden from the other recipients.
+- Deleting from **Inbox** or **Sent** only affects the current mailbox. The message stays in **All mail**.
+- Deleting from **All mail** removes the message for everyone.
+- Anyone who can open the web interface can read all captured mail, so don't expose it to the internet.
 
 ### Example: Send Test Email
 
@@ -101,7 +114,10 @@ func main() {
         "Subject: " + subject + "\r\n\r\n" +
         body + "\r\n")
 
-    smtp.SendMail("localhost:2025", nil, from, []string{to}, msg)
+    auth := smtp.PlainAuth("", "localsmtp", "localsmtp", "localhost")
+    if err := smtp.SendMail("localhost:2025", auth, from, []string{to}, msg); err != nil {
+        panic(err)
+    }
 }
 ```
 
@@ -152,6 +168,13 @@ cd web && npm run build && cd ..
 
 # Build the binary
 go build -o localsmtp ./cmd/localsmtp
+```
+
+### Testing
+
+```bash
+go test -race ./...
+cd web && npm test
 ```
 
 ## Contributing
