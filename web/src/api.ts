@@ -1,107 +1,92 @@
-import type { AccountSummary, MessageDetail, MessageSummary, User } from "./types";
+import type { AccountSummary, Box, Draft, MessageAction, MessageDetail, MessagePage, User } from "./types";
 
-type MessageListResponse = {
-  messages: MessageSummary[];
-  page: number;
-  limit: number;
-  total: number;
-  hasMore: boolean;
-  nextPage: number;
-};
+export class ApiError extends Error {
+  status: number;
 
-const headers = {
-  "Content-Type": "application/json",
-};
-
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const response = await fetch(path, {
-    credentials: "include",
-    ...options,
-    headers: {
-      ...headers,
-      ...(options.headers || {}),
-    },
-  });
-
-  if (!response.ok) {
-    const message = await response.text();
-    throw new Error(message || response.statusText);
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
   }
-  if (response.status === 204) {
-    return undefined as T;
-  }
-  return response.json() as Promise<T>;
 }
 
-export async function getMe(): Promise<User> {
-  return request<User>("/api/me");
+async function send(path: string, options: RequestInit = {}): Promise<Response> {
+  const response = await fetch(path, options);
+  if (!response.ok) {
+    const message = (await response.text()).trim();
+    throw new ApiError(response.status, message || response.statusText);
+  }
+  return response;
+}
+
+async function getJSON<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const response = await send(path, { signal });
+  return response.json();
+}
+
+function post(path: string, body?: unknown): Promise<Response> {
+  return send(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export function rawMessageUrl(id: string): string {
+  return `/api/messages/${id}/raw`;
+}
+
+export function attachmentUrl(messageId: string, attachmentId: number): string {
+  return `/api/messages/${messageId}/attachments/${attachmentId}`;
+}
+
+export function getMe(): Promise<User> {
+  return getJSON("/api/me");
 }
 
 export async function login(email: string): Promise<User> {
-  return request<User>("/api/login", {
-    method: "POST",
-    body: JSON.stringify({ email }),
-  });
+  const response = await post("/api/login", { email });
+  return response.json();
 }
 
 export async function logout(): Promise<void> {
-  await request<void>("/api/logout", { method: "POST" });
+  await post("/api/logout");
 }
 
-export async function getAccounts(): Promise<{ accounts: AccountSummary[] }> {
-  return request<{ accounts: AccountSummary[] }>("/api/accounts");
+export async function getAccounts(signal?: AbortSignal): Promise<AccountSummary[]> {
+  const { accounts } = await getJSON<{ accounts: AccountSummary[] }>("/api/accounts", signal);
+  return accounts;
 }
 
-export async function listMessages(
-  email: string,
-  box: string,
-  search: string,
-  page: number,
-  limit: number
-): Promise<MessageListResponse> {
-  const params = new URLSearchParams();
-  params.set("email", email);
-  params.set("box", box);
-  if (search) {
-    params.set("search", search);
-  }
-  params.set("page", String(page));
-  params.set("limit", String(limit));
-  return request<MessageListResponse>(`/api/messages?${params.toString()}`);
-}
-
-export async function getMessage(email: string, id: string): Promise<MessageDetail> {
-  return request<MessageDetail>(`/api/messages/${id}?email=${encodeURIComponent(email)}`);
-}
-
-export async function deleteMessage(email: string, id: string): Promise<void> {
-  await request<void>(`/api/messages/${id}?email=${encodeURIComponent(email)}`, {
-    method: "DELETE",
+export function listMessages(
+  query: { email: string; box: Box; search: string; page: number; limit: number },
+  signal?: AbortSignal,
+): Promise<MessagePage> {
+  const params = new URLSearchParams({
+    email: query.email,
+    box: query.box,
+    search: query.search,
+    page: String(query.page),
+    limit: String(query.limit),
   });
+  return getJSON(`/api/messages?${params}`, signal);
 }
 
-export async function getRawMessage(email: string, id: string): Promise<string> {
-  const response = await fetch(`/api/messages/${id}/raw?email=${encodeURIComponent(email)}`, {
-    credentials: "include",
-  });
-  if (!response.ok) {
-    const message = await response.text();
-    throw new Error(message || response.statusText);
-  }
+export function getMessage(email: string, box: Box, id: string, signal?: AbortSignal): Promise<MessageDetail> {
+  return getJSON(`/api/messages/${encodeURIComponent(id)}?${new URLSearchParams({ email, box })}`, signal);
+}
+
+export async function getRawMessage(id: string, signal?: AbortSignal): Promise<string> {
+  const response = await send(rawMessageUrl(id), { signal });
   return response.text();
 }
 
-export async function sendMessage(
-  email: string,
-  payload: {
-    to: string[];
-    subject: string;
-    text: string;
-    html: string;
-  }
-): Promise<void> {
-  await request<void>(`/api/send?email=${encodeURIComponent(email)}`, {
-    method: "POST",
-    body: JSON.stringify(payload),
+export async function updateMessages(email: string, box: Box, action: MessageAction, ids: string[]): Promise<void> {
+  await post(`/api/messages/actions?${new URLSearchParams({ email, box })}`, { action, ids });
+}
+
+export async function sendMessage(email: string, draft: Draft): Promise<void> {
+  await post(`/api/send?${new URLSearchParams({ email })}`, {
+    ...draft,
+    to: draft.to.split(",").map((address) => address.trim()).filter(Boolean),
   });
 }
