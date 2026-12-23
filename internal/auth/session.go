@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -50,8 +51,12 @@ func (m *Manager) IssueEmails(emails []string, now time.Time) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	escaped := make([]string, len(normalized))
+	for i, email := range normalized {
+		escaped[i] = url.PathEscape(email)
+	}
 	timestamp := strconv.FormatInt(now.Unix(), 10)
-	payload := strings.Join(normalized, ",") + "|" + timestamp
+	payload := strings.Join(escaped, ",") + "|" + timestamp
 	sig := m.sign(payload)
 	token := payload + "|" + sig
 	return base64.RawURLEncoding.EncodeToString([]byte(token)), nil
@@ -81,7 +86,13 @@ func (m *Manager) Parse(token string, now time.Time) ([]string, error) {
 	if now.Sub(issuedAt) > m.maxAge {
 		return nil, errors.New("session expired")
 	}
-	emails, err := normalizeEmailList(strings.Split(parts[0], ","))
+	emails := strings.Split(parts[0], ",")
+	for i, escaped := range emails {
+		if emails[i], err = url.PathUnescape(escaped); err != nil {
+			return nil, errors.New("invalid session token")
+		}
+	}
+	emails, err = normalizeEmailList(emails)
 	if err != nil {
 		return nil, err
 	}

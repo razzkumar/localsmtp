@@ -14,6 +14,7 @@ type Config struct {
 	SMTPAuthEnabled bool
 	SMTPUsername    string
 	SMTPPassword    string
+	MaxMessages     int
 }
 
 func Load() Config {
@@ -25,6 +26,7 @@ func Load() Config {
 		SMTPAuthEnabled: getEnvBool("SMTP_AUTH_ENABLED", true),
 		SMTPUsername:    getEnvString("SMTP_USERNAME", "localsmtp"),
 		SMTPPassword:    getEnvString("SMTP_PASSWORD", "localsmtp"),
+		MaxMessages:     getEnvInt("MAX_MESSAGES", 0),
 	}
 }
 
