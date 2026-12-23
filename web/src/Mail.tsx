@@ -376,7 +376,7 @@ export function Mail({ user, onUserChange }: { user: User; onUserChange: (user: 
           initial={compose.draft}
           onClose={() => setCompose(null)}
           onSent={() => {
-            setCompose(null);
+            setCompose((current) => (current === compose ? null : current));
             setToast("Message sent.");
           }}
         />
