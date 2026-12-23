@@ -1,11 +1,12 @@
-FROM node:24-alpine AS web-build
+FROM --platform=$BUILDPLATFORM node:24-alpine AS web-build
 WORKDIR /app/web
 COPY web/package*.json ./
-RUN npm install
+RUN npm ci
 COPY web/ ./
 RUN npm run build
 
-FROM golang:1.25 AS go-build
+FROM --platform=$BUILDPLATFORM golang:1.27 AS go-build
+ARG TARGETOS TARGETARCH
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
@@ -14,7 +15,7 @@ COPY internal ./internal
 COPY web ./web
 COPY README.md ./
 COPY --from=web-build /app/web/dist ./web/dist
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /bin/localsmtp ./cmd/localsmtp
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /bin/localsmtp ./cmd/localsmtp
 
 FROM alpine:3.23
 RUN adduser -D -H -s /sbin/nologin localsmtp
