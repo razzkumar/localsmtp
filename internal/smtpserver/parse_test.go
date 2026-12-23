@@ -144,6 +144,21 @@ func TestParseMessageContent(t *testing.T) {
 			attachments: []store.Attachment{{Filename: "a.pdf", ContentType: "application/pdf", Data: []byte("pdf"), Size: 3}},
 		},
 		{
+			name:    "malformed content type parameter",
+			raw:     crlf("Subject: s", `Content-Type: Text/HTML; charset="utf-8`, "", "<b>hi</b>"),
+			subject: "s",
+			html:    "<b>hi</b>",
+			plain:   "hi",
+		},
+		{
+			name: "text attachments keep their original bytes",
+			raw: crlf("Subject: s", "Content-Type: multipart/mixed; boundary=B", "",
+				"--B", "Content-Type: text/csv; charset=iso-8859-1", "Content-Disposition: attachment; filename=a.csv",
+				"Content-Transfer-Encoding: quoted-printable", "", "caf=E9", "--B--"),
+			subject:     "s",
+			attachments: []store.Attachment{{Filename: "a.csv", ContentType: "text/csv", Data: []byte("caf\xe9"), Size: 4}},
+		},
+		{
 			name:    "unknown transfer encoding on the whole message",
 			raw:     crlf("Subject: s", "Content-Transfer-Encoding: utf-8", "", "text"),
 			subject: "s",

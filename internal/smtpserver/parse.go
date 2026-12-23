@@ -1,6 +1,7 @@
 package smtpserver
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"github.com/emersion/go-message"
 	_ "github.com/emersion/go-message/charset"
 	"github.com/emersion/go-message/mail"
+	"github.com/emersion/go-message/textproto"
 	"github.com/google/uuid"
 
 	"github.io/razzkumar/localsmtp/internal/store"
@@ -22,6 +24,7 @@ import (
 const (
 	unknownSender       = "unknown@localsmtp"
 	invisibleCharacters = "\u00ad\u034f\u200b\u200c\u200d\ufeff"
+	unknownContentType  = "application/octet-stream"
 	maxNesting          = 32
 )
 
@@ -43,13 +46,14 @@ func parseMessage(envelopeFrom string, envelopeTo []string, raw []byte) (store.M
 		CreatedAt:    time.Now(),
 	}
 
-	entity, readErr := message.Read(bytes.NewReader(raw))
-	if entity == nil {
+	body := bufio.NewReader(bytes.NewReader(raw))
+	fields, err := textproto.ReadHeader(body)
+	if err != nil {
 		parsed.From = cmp.Or(parsed.From, unknownSender)
-		return parsed, resolveRecipients(envelopeTo, nil), nil, readErr
+		return parsed, resolveRecipients(envelopeTo, nil), nil, err
 	}
 
-	header := mail.Header{Header: entity.Header}
+	header := mail.Header{Header: message.Header{Header: fields}}
 	subject, err := header.Subject()
 	if err != nil {
 		subject = header.Get("Subject")
@@ -61,57 +65,94 @@ func parseMessage(envelopeFrom string, envelopeTo []string, raw []byte) (store.M
 	}
 	parsed.From = cmp.Or(parsed.From, unknownSender)
 
-	attachments, partErr := parseParts(entity, &parsed)
+	content := &content{}
+	content.read(header.Header, body, 0)
+	parsed.TextBody = strings.Join(content.text, "\n")
+	parsed.HTMLBody = strings.Join(content.html, "\n")
 	parsed.Plain = plainText(parsed.TextBody, parsed.HTMLBody)
-	return parsed, resolveRecipients(envelopeTo, headerRecipients(header)), attachments, errors.Join(readErr, partErr)
-}
-
-func parseParts(entity *message.Entity, parsed *store.Message) ([]store.Attachment, error) {
-	var attachments []store.Attachment
-	var textParts, htmlParts []string
-	var firstProblem error
-
-	walkErr := entity.Walk(func(path []int, part *message.Entity, partErr error) error {
-		if len(path) > maxNesting {
-			return errTooDeep
-		}
-		mediaType, _, _ := part.Header.ContentType()
-		if strings.HasPrefix(mediaType, "multipart/") {
-			return nil
-		}
-		body, readErr := io.ReadAll(part.Body)
-		if firstProblem == nil {
-			firstProblem = errors.Join(partErr, readErr)
-		}
-
-		disposition, _, _ := part.Header.ContentDisposition()
-		attached := disposition == "attachment"
-		switch {
-		case !attached && (mediaType == "text/plain" || mediaType == ""):
-			textParts = append(textParts, string(body))
-		case !attached && mediaType == "text/html":
-			htmlParts = append(htmlParts, string(body))
-		default:
-			attachments = append(attachments, store.Attachment{
-				Filename:    attachmentFilename(part.Header),
-				ContentType: cmp.Or(mediaType, "application/octet-stream"),
-				ContentID:   strings.Trim(part.Header.Get("Content-Id"), "<> "),
-				Data:        body,
-				Size:        int64(len(body)),
-			})
-		}
-		return nil
-	})
-	parsed.TextBody = strings.Join(textParts, "\n")
-	parsed.HTMLBody = strings.Join(htmlParts, "\n")
-
 	referenced := referencedContentIDs(parsed.HTMLBody)
-	for i := range attachments {
-		if !referenced[attachments[i].ContentID] {
-			attachments[i].ContentID = ""
+	for i, attachment := range content.attachments {
+		if !referenced[attachment.ContentID] {
+			content.attachments[i].ContentID = ""
 		}
 	}
-	return attachments, errors.Join(firstProblem, walkErr)
+	return parsed, resolveRecipients(envelopeTo, headerRecipients(header)), content.attachments, content.firstProblem
+}
+
+type content struct {
+	text         []string
+	html         []string
+	attachments  []store.Attachment
+	firstProblem error
+}
+
+func (c *content) read(header message.Header, body io.Reader, depth int) {
+	declaredType, parameters, _ := header.ContentType()
+	mediaType := withoutParameters(declaredType)
+	if strings.HasPrefix(mediaType, "multipart/") {
+		c.readParts(textproto.NewMultipartReader(body, parameters["boundary"]), depth+1)
+		return
+	}
+
+	declaredDisposition, _, _ := header.ContentDisposition()
+	isText := mediaType == "text/plain" || mediaType == ""
+	if withoutParameters(declaredDisposition) != "attachment" && (isText || mediaType == "text/html") {
+		decoded := string(c.decode(header, body))
+		if isText {
+			c.text = append(c.text, decoded)
+		} else {
+			c.html = append(c.html, decoded)
+		}
+		return
+	}
+
+	untyped := header.Copy()
+	untyped.Set("Content-Type", unknownContentType)
+	data := c.decode(untyped, body)
+	c.attachments = append(c.attachments, store.Attachment{
+		Filename:    attachmentFilename(header),
+		ContentType: cmp.Or(mediaType, unknownContentType),
+		ContentID:   strings.Trim(header.Get("Content-Id"), "<> "),
+		Data:        data,
+		Size:        int64(len(data)),
+	})
+}
+
+func (c *content) readParts(parts *textproto.MultipartReader, depth int) {
+	if depth > maxNesting {
+		c.note(errTooDeep)
+		return
+	}
+	for {
+		part, err := parts.NextPart()
+		if errors.Is(err, io.EOF) {
+			return
+		}
+		if err != nil {
+			c.note(err)
+			return
+		}
+		c.read(message.Header{Header: part.Header}, part, depth)
+	}
+}
+
+func (c *content) decode(header message.Header, body io.Reader) []byte {
+	entity, err := message.New(header, body)
+	c.note(err)
+	data, err := io.ReadAll(entity.Body)
+	c.note(err)
+	return data
+}
+
+func (c *content) note(problem error) {
+	if c.firstProblem == nil {
+		c.firstProblem = problem
+	}
+}
+
+func withoutParameters(value string) string {
+	bare, _, _ := strings.Cut(value, ";")
+	return strings.ToLower(strings.TrimSpace(bare))
 }
 
 func attachmentFilename(header message.Header) string {
