@@ -151,6 +151,27 @@ func TestParseMessageContent(t *testing.T) {
 			plain:   "hi",
 		},
 		{
+			name:    "missing semicolon after the content type",
+			raw:     crlf("Subject: s", "Content-Type: text/html charset=utf-8", "", "<b>hi</b>"),
+			subject: "s",
+			html:    "<b>hi</b>",
+			plain:   "hi",
+		},
+		{
+			name:    "unquoted boundary with special characters",
+			raw:     crlf("Subject: s", "Content-Type: multipart/mixed; boundary=----=_Part_1.2", "", "------=_Part_1.2", "", "text", "------=_Part_1.2--"),
+			subject: "s",
+			text:    "text",
+			plain:   "text",
+		},
+		{
+			name:    "boundary next to a malformed parameter",
+			raw:     crlf("Subject: s", `Content-Type: Multipart/Mixed; boundary="B"; charset="utf`, "", "--B", "", "text", "--B--"),
+			subject: "s",
+			text:    "text",
+			plain:   "text",
+		},
+		{
 			name: "text attachments keep their original bytes",
 			raw: crlf("Subject: s", "Content-Type: multipart/mixed; boundary=B", "",
 				"--B", "Content-Type: text/csv; charset=iso-8859-1", "Content-Disposition: attachment; filename=a.csv",
