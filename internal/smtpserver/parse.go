@@ -32,6 +32,7 @@ var (
 	errTooDeep          = errors.New("multipart nesting is too deep")
 	contentIDReference  = regexp.MustCompile(`(?i)cid:([^"'<>()\s]+)`)
 	addressInFreeText   = regexp.MustCompile(`[^\s<>()\[\],;:"]+@[^\s<>()\[\],;:"]+`)
+	boundaryInFreeText  = regexp.MustCompile(`(?i)boundary="?([^";\s]+)`)
 	tagsWithHiddenText  = []string{"style", "script", "title"}
 	recipientHeaderKind = []struct{ header, kind string }{{"To", "to"}, {"Cc", "cc"}, {"Bcc", "bcc"}}
 )
@@ -90,7 +91,11 @@ func (c *content) read(header message.Header, body io.Reader, depth int) {
 	declaredType, parameters, _ := header.ContentType()
 	mediaType := withoutParameters(declaredType)
 	if strings.HasPrefix(mediaType, "multipart/") {
-		c.readParts(textproto.NewMultipartReader(body, parameters["boundary"]), depth+1)
+		boundary := parameters["boundary"]
+		if match := boundaryInFreeText.FindStringSubmatch(header.Get("Content-Type")); boundary == "" && match != nil {
+			boundary = match[1]
+		}
+		c.readParts(textproto.NewMultipartReader(body, boundary), depth+1)
 		return
 	}
 
@@ -151,8 +156,11 @@ func (c *content) note(problem error) {
 }
 
 func withoutParameters(value string) string {
-	bare, _, _ := strings.Cut(value, ";")
-	return strings.ToLower(strings.TrimSpace(bare))
+	bare := strings.TrimSpace(value)
+	if end := strings.IndexAny(bare, "; \t\r\n"); end >= 0 {
+		bare = bare[:end]
+	}
+	return strings.ToLower(bare)
 }
 
 func attachmentFilename(header message.Header) string {
